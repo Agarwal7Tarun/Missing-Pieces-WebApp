@@ -1,0 +1,5 @@
+- Keep the Missing Pieces event application production-oriented.
+- Preserve role separation for Admin, Organizer, Judge, and Team users.
+- Use the SQLite backend and Socket.IO state synchronization for event controls.
+- Maintain the jigsaw-inspired dark-purple visual system.
+- Verify changes with `npm run build`.
