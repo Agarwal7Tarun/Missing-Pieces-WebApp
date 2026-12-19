@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, f
 CREATE TABLE IF NOT EXISTS invites (id INTEGER PRIMARY KEY AUTOINCREMENT, from_team TEXT, to_team TEXT, slot TEXT, status TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, team TEXT, content TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS submissions (id INTEGER PRIMARY KEY AUTOINCREMENT, team_code TEXT, decision TEXT, evidence TEXT, risks TEXT, submitted_at TEXT);
+CREATE TABLE IF NOT EXISTS submission_drafts (team_code TEXT PRIMARY KEY, decision TEXT NOT NULL, evidence TEXT NOT NULL, risks TEXT NOT NULL, saved_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS purchased_items (id INTEGER PRIMARY KEY AUTOINCREMENT, team_code TEXT, vault_id INTEGER, purchased_at TEXT);
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, case_title TEXT, case_study TEXT, question TEXT);
 CREATE TABLE IF NOT EXISTS team_members (id INTEGER PRIMARY KEY AUTOINCREMENT, team_code TEXT, member_name TEXT, member_order INTEGER);
@@ -264,6 +265,7 @@ app.post('/api/teams/:code/remove', (req,res) => {
   db.prepare('DELETE FROM users WHERE role=? AND team_code=?').run('team',code);
   db.prepare('DELETE FROM purchased_items WHERE team_code=?').run(code);
   db.prepare('DELETE FROM submissions WHERE team_code=?').run(code);
+  db.prepare('DELETE FROM submission_drafts WHERE team_code=?').run(code);
   db.prepare('DELETE FROM team_scores WHERE team_code=?').run(code);
   db.prepare('DELETE FROM invites WHERE from_team=? OR to_team=?').run(code,code);
   db.prepare('DELETE FROM messages WHERE team=?').run(code);
@@ -306,17 +308,37 @@ app.post('/api/vault/:id/purchase', (req,res) => {
 });
 
 app.post('/api/transfer', (req,res) => {
+  const session = requestSession(req);
+  if (!session) return res.status(401).json({ error:'A Team login is required to transfer credits' });
+  if (session.role !== 'team' || !session.teamCode) {
+    return res.status(403).json({ error:'Only a Team account can transfer credits' });
+  }
   if (!eventRow().credit_transfer_enabled) {
     return res.status(409).json({ error:'Time for trading data is over' });
   }
-  const { from,to,amount,note } = req.body;
-  const sender = db.prepare('SELECT * FROM teams WHERE code=?').get(from);
-  const receiver = db.prepare('SELECT * FROM teams WHERE code=?').get(to);
+  const { to,amount,note } = req.body;
+  const receiverCode = typeof to === 'string' ? to.trim().toUpperCase() : '';
+  if (!receiverCode) return res.status(400).json({ error:'Choose a team to receive the credits' });
+  if (receiverCode === session.teamCode) {
+    return res.status(400).json({ error:'You cannot transfer credits to your own team' });
+  }
+  if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount < 1) {
+    return res.status(400).json({ error:'Transfer amount must be a positive whole number' });
+  }
+  const sender = db.prepare('SELECT * FROM teams WHERE code=?').get(session.teamCode);
+  const receiver = db.prepare('SELECT * FROM teams WHERE code=?').get(receiverCode);
   if (!sender || !receiver) return res.status(404).json({ error:'Team not found' });
-  if (sender.credits < Number(amount)) return res.status(400).json({ error:'Insufficient credits' });
-  db.prepare('UPDATE teams SET credits=credits-? WHERE code=?').run(Number(amount),from);
-  db.prepare('UPDATE teams SET credits=credits+? WHERE code=?').run(Number(amount),to);
-  db.prepare('INSERT INTO transactions (from_team,to_team,amount,note,created_at) VALUES (?,?,?,?,?)').run(from,to,Number(amount),note || 'Information exchange',new Date().toISOString());
+  if (sender.credits < amount) return res.status(400).json({ error:'Insufficient credits' });
+  const transferCredits = db.transaction(() => {
+    const debit = db.prepare('UPDATE teams SET credits=credits-? WHERE code=? AND credits>=?')
+      .run(amount,session.teamCode,amount);
+    if (!debit.changes) return false;
+    db.prepare('UPDATE teams SET credits=credits+? WHERE code=?').run(amount,receiverCode);
+    db.prepare('INSERT INTO transactions (from_team,to_team,amount,note,created_at) VALUES (?,?,?,?,?)')
+      .run(session.teamCode,receiverCode,amount,note || 'Information exchange',new Date().toISOString());
+    return true;
+  });
+  if (!transferCredits()) return res.status(400).json({ error:'Insufficient credits' });
   emitState(); res.json(snapshot());
 });
 
@@ -333,6 +355,42 @@ app.post('/api/messages', (req,res) => {
   db.prepare('INSERT INTO messages (team,content,created_at) VALUES (?,?,?)').run(req.body.team,req.body.content,new Date().toISOString());
   emitState(); res.json(snapshot());
 });
+app.get('/api/submission-draft', (req,res) => {
+  const session = requestSession(req);
+  if (!session) return res.status(401).json({ error:'A Team login is required to load a draft' });
+  if (session.role !== 'team' || !session.teamCode) {
+    return res.status(403).json({ error:'Only a Team account can load a submission draft' });
+  }
+  const draft = db.prepare('SELECT decision,evidence,risks,saved_at FROM submission_drafts WHERE team_code=?')
+    .get(session.teamCode);
+  res.json({ draft:draft || null });
+});
+app.post('/api/submission-draft', (req,res) => {
+  const session = requestSession(req);
+  if (!session) return res.status(401).json({ error:'A Team login is required to save a draft' });
+  if (session.role !== 'team' || !session.teamCode) {
+    return res.status(403).json({ error:'Only a Team account can save a submission draft' });
+  }
+  const { decision,evidence,risks } = req.body;
+  if ([decision,evidence,risks].some(value => typeof value !== 'string')) {
+    return res.status(400).json({ error:'Draft fields must be text' });
+  }
+  if (!db.prepare('SELECT 1 FROM teams WHERE code=?').get(session.teamCode)) {
+    return res.status(404).json({ error:'Team not found' });
+  }
+  if (db.prepare('SELECT 1 FROM submissions WHERE team_code=?').get(session.teamCode)) {
+    return res.status(409).json({ error:'This team has already submitted a final decision' });
+  }
+  db.prepare(`
+    INSERT INTO submission_drafts (team_code,decision,evidence,risks,saved_at) VALUES (?,?,?,?,?)
+    ON CONFLICT(team_code) DO UPDATE SET
+      decision=excluded.decision,
+      evidence=excluded.evidence,
+      risks=excluded.risks,
+      saved_at=excluded.saved_at
+  `).run(session.teamCode,decision,evidence,risks,new Date().toISOString());
+  res.json(snapshot());
+});
 app.post('/api/submissions', (req,res) => {
   const session = requestSession(req);
   if (!session) return res.status(401).json({ error:'A team login is required to submit a decision' });
@@ -344,9 +402,17 @@ app.post('/api/submissions', (req,res) => {
   if (!isEventTimerRunning()) {
     return res.status(409).json({ error:'Team submissions are available only while the event timer is running' });
   }
-  const existing = db.prepare('SELECT id FROM submissions WHERE team_code=?').get(normalizedCode);
-  if (existing) return res.status(409).json({ error:'This team has already submitted a final decision' });
-  db.prepare('INSERT INTO submissions (team_code,decision,evidence,risks,submitted_at) VALUES (?,?,?,?,?)').run(normalizedCode,decision,evidence,risks,new Date().toISOString());
+  if ([decision,evidence,risks].some(value => typeof value !== 'string' || !value.trim())) {
+    return res.status(400).json({ error:'Complete the decision, evidence, and risk fields' });
+  }
+  const saveFinalSubmission = db.transaction(() => {
+    if (db.prepare('SELECT id FROM submissions WHERE team_code=?').get(normalizedCode)) return false;
+    db.prepare('INSERT INTO submissions (team_code,decision,evidence,risks,submitted_at) VALUES (?,?,?,?,?)')
+      .run(normalizedCode,decision,evidence,risks,new Date().toISOString());
+    db.prepare('DELETE FROM submission_drafts WHERE team_code=?').run(normalizedCode);
+    return true;
+  });
+  if (!saveFinalSubmission()) return res.status(409).json({ error:'This team has already submitted a final decision' });
   emitState(); res.json(snapshot());
 });
 app.post('/api/admin/users', (req,res) => {
@@ -456,6 +522,7 @@ app.post('/api/reset/:scope', (req,res) => {
     db.prepare('DELETE FROM invites').run();
     db.prepare('DELETE FROM messages').run();
     db.prepare('DELETE FROM submissions').run();
+    db.prepare('DELETE FROM submission_drafts').run();
     db.prepare('DELETE FROM team_scores').run();
     db.prepare('DELETE FROM purchased_items').run();
     clearTeamCaseExtensions();
@@ -484,6 +551,7 @@ app.post('/api/reset/:scope', (req,res) => {
     }
   } else if (scope === 'submissions') {
     db.prepare('DELETE FROM submissions').run();
+    db.prepare('DELETE FROM submission_drafts').run();
     db.prepare('DELETE FROM team_scores').run();
   } else if (scope === 'vault') {
     db.prepare('DELETE FROM vault').run();
@@ -492,6 +560,7 @@ app.post('/api/reset/:scope', (req,res) => {
     db.prepare('DELETE FROM users WHERE role=?').run('team');
     db.prepare('DELETE FROM team_scores').run();
     db.prepare('DELETE FROM submissions').run();
+    db.prepare('DELETE FROM submission_drafts').run();
   } else {
     return res.status(400).json({ error:'Unknown reset scope' });
   }

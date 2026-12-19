@@ -250,16 +250,17 @@ button { letter-spacing: .04em; }
 }
 
 .team-question-panel .panel-heading {
-  min-height: 58px;
-  align-items: flex-start;
-  margin-bottom: 18px;
-  padding-bottom: 12px;
+  height: auto;
+  min-height: 52px;
+  align-items: center;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
 }
 
 .team-question-grid {
   display: grid;
-  grid-template-columns: minmax(180px, .38fr) minmax(0, 1fr) minmax(0, 1fr);
-  gap: 16px;
+  grid-template-columns: minmax(180px, .4fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
   align-items: end;
   margin: 0 0 14px;
 }
@@ -284,17 +285,13 @@ button { letter-spacing: .04em; }
 }
 
 .team-question-grid select {
-  height: 46px;
+  height: 44px;
+  padding: 0 12px;
 }
 
 .team-question-grid textarea {
-  height: 92px;
+  height: 100px;
   resize: vertical;
-}
-
-.team-question-grid .private-extension-field textarea {
-  border-color: #b82420;
-  background: #fff8ed;
 }
 
 .private-extension {

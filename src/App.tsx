@@ -11,6 +11,7 @@ import './poster-theme.css'
 type Role = 'admin' | 'organizer' | 'judge' | 'team'
 type Team = { code:string; name:string; department:string; credits:number }
 type VaultItem = { id:number; title:string; cost:number; reliability:string; department:string }
+type SubmissionDraft = { decision:string; evidence:string; risks:string; saved_at:string }
 type State = {
   event:{name:string;status:string;elapsed:number;duration:number;mission_update:string;mission_update_id:number;credit_transfer_enabled:number;vault_unlocked:number}
   settings:{case_title:string;case_study:string;question:string}
@@ -48,6 +49,15 @@ async function getTeamVaultDetails(teamCode:string,sessionToken:string) {
   const data = await response.json()
   if (!response.ok) throw new Error(data.error || 'Could not load purchased Data Vault details')
   return data as {id:number;detail:string}[]
+}
+
+async function getTeamSubmissionDraft(sessionToken:string) {
+  const response = await fetch(`${API}/api/submission-draft`,{
+    headers:{Authorization:`Bearer ${sessionToken}`}
+  })
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.error || 'Could not load the saved draft')
+  return data.draft as SubmissionDraft | null
 }
 
 async function getAdminCredentials(sessionToken:string) {
@@ -232,7 +242,7 @@ function TeamDashboard({state,teamCode,sessionToken,post}:{state:State;teamCode:
     {tab==='Case Study' && <CaseStudy state={state} teamCode={teamCode} sessionToken={sessionToken} />}
     {tab==='Data Vault' && <DataVault state={state} team={team} sessionToken={sessionToken} post={post}/>} 
     {tab==='Exchange' && <Exchange state={state} team={team} post={post}/>} 
-    {tab==='Submit' && <Submit state={state} team={team} post={post}/>} 
+    {tab==='Submit' && <Submit state={state} team={team} sessionToken={sessionToken} post={post}/>}
   </>
 }
 
@@ -316,51 +326,102 @@ function DataVault({state,team,sessionToken,post}:{state:State;team:Team;session
 }
 
 function Exchange({state,team,post}:{state:State;team:Team;post:(p:string,b?:any)=>Promise<void>}) {
-  const [to,setTo] = useState('B'); const [amount,setAmount] = useState(1); const [slot,setSlot] = useState('09:40'); const [message,setMessage] = useState('')
-  const sendInvite=()=>post('/api/invites',{from:team.code,to,slot})
+  const recipientCodes=state.teams.filter(t=>t.code!==team.code).map(t=>t.code)
+  const recipientKey=recipientCodes.join('|')
+  const [inviteTo,setInviteTo] = useState(recipientCodes[0] || '')
+  const [transferTo,setTransferTo] = useState(recipientCodes[0] || '')
+  const [amount,setAmount] = useState(1); const [slot,setSlot] = useState('09:40'); const [message,setMessage] = useState('')
+  const [transferring,setTransferring] = useState(false)
+  useEffect(()=>{
+    if(!recipientCodes.includes(inviteTo)) setInviteTo(recipientCodes[0] || '')
+    if(!recipientCodes.includes(transferTo)) setTransferTo(recipientCodes[0] || '')
+  },[recipientKey])
+  const sendInvite=()=>post('/api/invites',{from:team.code,to:inviteTo,slot})
   const [transferMessage,setTransferMessage]=useState('')
+  const canTransfer=Boolean(state.event.credit_transfer_enabled&&transferTo&&Number.isSafeInteger(amount)&&amount>0&&amount<=team.credits&&!transferring)
   const transfer=async()=>{
-    try { await post('/api/transfer',{from:team.code,to,amount,note:'Information exchange'}); setTransferMessage('Credits transferred') }
+    if(!canTransfer) return
+    setTransferring(true)
+    setTransferMessage('')
+    try { await post('/api/transfer',{to:transferTo,amount,note:'Information exchange'}); setTransferMessage('Credits transferred') }
     catch(error:any) { setTransferMessage(error.message) }
+    finally { setTransferring(false) }
   }
   const sendMessage=()=>{if(message.trim()) {post('/api/messages',{team:team.code,content:message});setMessage('')}}
   const invites=state.invites.filter(i=>i.from_team===team.code||i.to_team===team.code)
   return <div className="content-grid exchange-grid">
     <section className="panel"><div className="panel-heading"><div><span className="tiny-label">TRADE DESK</span><h3>Request a meeting</h3></div></div>
-      <div className="form-grid"><label>Team<select value={to} onChange={e=>setTo(e.target.value)}>{state.teams.filter(t=>t.code!==team.code).map(t=><option key={t.code} value={t.code}>{t.name}</option>)}</select></label><label>Time slot<input value={slot} onChange={e=>setSlot(e.target.value)} /></label></div>
-      <button className="primary full" onClick={sendInvite}>Send invitation <Send size={15}/></button>
+      <div className="form-grid"><label>Team<select value={inviteTo} onChange={e=>setInviteTo(e.target.value)}>{state.teams.filter(t=>t.code!==team.code).map(t=><option key={t.code} value={t.code}>{t.name}</option>)}</select></label><label>Time slot<input value={slot} onChange={e=>setSlot(e.target.value)} /></label></div>
+      <button className="primary full" onClick={sendInvite} disabled={!inviteTo}>Send invitation <Send size={15}/></button>
       <div className="request-list">{invites.map(i=>{const mine=i.to_team===team.code;return <div className="request" key={i.id}><div><strong>{i.from_team} → {i.to_team}</strong><span>{i.slot} · {i.status}</span></div>{mine&&i.status==='pending'&&<div className="request-actions"><button onClick={()=>post(`/api/invites/${i.id}/status`,{status:'accepted'})}><Check size={14}/></button><button onClick={()=>post(`/api/invites/${i.id}/status`,{status:'rejected'})}><X size={14}/></button></div>}</div>})}</div>
     </section>
     <section className="panel"><div className="panel-heading"><div><span className="tiny-label">CREDIT TRANSFER</span><h3>Exchange information</h3></div></div>
-      <div className="form-grid"><label>Send to<select value={to} onChange={e=>setTo(e.target.value)}>{state.teams.filter(t=>t.code!==team.code).map(t=><option key={t.code} value={t.code}>{t.name}</option>)}</select></label><label>Credits<input type="number" min="1" max={team.credits} value={amount} onChange={e=>setAmount(Number(e.target.value))}/></label></div>
-      <button className="secondary full" onClick={transfer} disabled={!state.event.credit_transfer_enabled}>Transfer credits <ArrowRightLeft size={15}/></button>
+      <div className="form-grid"><label>Send to<select value={transferTo} onChange={e=>setTransferTo(e.target.value)}>{state.teams.filter(t=>t.code!==team.code).map(t=><option key={t.code} value={t.code}>{t.name}</option>)}</select></label><label>Credits<input type="number" min="1" max={team.credits} step="1" value={amount} onChange={e=>setAmount(Number(e.target.value))}/></label></div>
+      <button className="secondary full" onClick={transfer} disabled={!canTransfer}>{transferring?'Transferring…':'Transfer credits'} <ArrowRightLeft size={15}/></button>
       {!state.event.credit_transfer_enabled?<div className="submission-message" role="status">Time for trading data is over</div>:transferMessage&&<div className="submission-message" role="status">{transferMessage}</div>}
       <div className="chat-box"><div className="chat-messages">{state.messages.slice(0,8).map(m=><div className={m.team===team.code?'message mine':'message'} key={m.id}><strong>Team {m.team}</strong><p>{m.content}</p></div>)}</div><div className="chat-input"><input placeholder="Write an update…" value={message} onChange={e=>setMessage(e.target.value)}/><button onClick={sendMessage}><Send size={15}/></button></div></div>
     </section>
   </div>
 }
 
-function Submit({state,team,post}:{state:State;team:Team;post:(p:string,b?:any)=>Promise<void>}) {
+function Submit({state,team,sessionToken,post}:{state:State;team:Team;sessionToken:string;post:(p:string,b?:any)=>Promise<void>}) {
   const [decision,setDecision] = useState(''); const [evidence,setEvidence] = useState(''); const [risks,setRisks] = useState('')
   const [message,setMessage] = useState('')
+  const [draftLoading,setDraftLoading] = useState(true)
+  const [savingDraft,setSavingDraft] = useState(false)
+  const [submitting,setSubmitting] = useState(false)
   const existing=state.submissions.find(submission=>submission.team_code===team.code)
   const eventRunning=state.event.status==='running'&&state.event.elapsed<state.event.duration
+  useEffect(()=>{
+    let active=true
+    getTeamSubmissionDraft(sessionToken)
+      .then(draft=>{
+        if(!active||!draft) return
+        setDecision(draft.decision)
+        setEvidence(draft.evidence)
+        setRisks(draft.risks)
+      })
+      .catch(error=>{if(active)setMessage(error.message)})
+      .finally(()=>{if(active)setDraftLoading(false)})
+    return ()=>{active=false}
+  },[sessionToken,team.code])
+  const saveDraft=async()=>{
+    if(existing||draftLoading||savingDraft) return
+    setSavingDraft(true)
+    setMessage('')
+    try {
+      await post('/api/submission-draft',{decision,evidence,risks})
+      setMessage('Draft saved. It has not been submitted for judging.')
+    } catch(error:any) {
+      setMessage(error.message)
+    } finally {
+      setSavingDraft(false)
+    }
+  }
   const submit=async()=>{
+    if(submitting||savingDraft||draftLoading) return
     if(existing) { setMessage('This team has already submitted'); return }
     if(!eventRunning) { setMessage('Submissions are available only while the event timer is running'); return }
     if(!decision.trim() || !evidence.trim() || !risks.trim()) { setMessage('Complete the decision, evidence, and risk fields'); return }
+    setSubmitting(true)
+    setMessage('')
     try { await post('/api/submissions',{teamCode:team.code,decision,evidence,risks}); setMessage('Final submission locked') }
     catch(error:any) { setMessage(error.message) }
+    finally { setSubmitting(false) }
   }
   return <div className="content-grid"><section className="panel form-panel"><div className="panel-heading"><div><span className="tiny-label">FINAL ASSEMBLY</span><h3>Your team decision</h3></div>{existing&&<span className="lock-label"><LockKeyhole size={13}/> LOCKED</span>}</div>
     {existing?<div className="submitted-summary"><div className="submitted-item"><span>Submitted action</span><p>{existing.decision}</p></div><div className="submitted-item"><span>Supporting evidence</span><p>{existing.evidence}</p></div><div className="submitted-item"><span>Risk assessment</span><p>{existing.risks}</p></div></div>:<>
-    <label>Recommended action<textarea value={decision} onChange={e=>setDecision(e.target.value)} placeholder="Choose the action your team recommends…" /></label>
-    <label>Supporting evidence<textarea value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="Reference the strongest evidence…" /></label>
-    <label>Risk assessment<textarea value={risks} onChange={e=>setRisks(e.target.value)} placeholder="Identify uncertainty and consequences…" /></label>
+    {draftLoading&&<div className="submission-message" role="status">Loading saved draft…</div>}
+    <label>Recommended action<textarea disabled={draftLoading} value={decision} onChange={e=>setDecision(e.target.value)} placeholder="Choose the action your team recommends…" /></label>
+    <label>Supporting evidence<textarea disabled={draftLoading} value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="Reference the strongest evidence…" /></label>
+    <label>Risk assessment<textarea disabled={draftLoading} value={risks} onChange={e=>setRisks(e.target.value)} placeholder="Identify uncertainty and consequences…" /></label>
     {!eventRunning&&<div className="submission-message">Submissions are locked until the timer is running.</div>}
-    <button className="primary" onClick={submit} disabled={!eventRunning}>Submit once for judging <Trophy size={16}/></button></>}
-    {message && <div className="submission-message">{message}</div>}
-  </section><section className="panel"><div className="panel-heading"><div><span className="tiny-label">PRE-SUBMISSION</span><h3>Judging criteria</h3></div></div><div className="criteria">{state.judgingCriteria.map((criterion,index)=><Criterion n={String(index+1).padStart(2,'0')} title={criterion.title}/>)}</div></section></div>
+    <div className="submission-actions">
+      <button className="secondary" onClick={saveDraft} disabled={draftLoading||savingDraft||submitting}> {savingDraft?'Saving draft…':'Save draft'} <Archive size={16}/></button>
+      <button className="primary" onClick={submit} disabled={!eventRunning||draftLoading||savingDraft||submitting}>{submitting?'Submitting…':'Submit once for judging'} <Trophy size={16}/></button>
+    </div></>}
+    {message && <div className="submission-message" role="status">{message}</div>}
+  </section><section className="panel"><div className="panel-heading"><div><span className="tiny-label">PRE-SUBMISSION</span><h3>Judging criteria</h3></div></div>  <div className="criteria">{state.judgingCriteria.map((criterion,index)=><Criterion key={criterion.id} n={String(index+1).padStart(2,'0')} title={criterion.title}/>)}</div></section></div>
 }
 function Criterion({n,title}:{n:string;title:string}){return <div className="criterion"><span>{n}</span><strong>{title}</strong><Eye size={15}/></div>}
 
@@ -377,7 +438,7 @@ function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?
   const [teamName,setTeamName] = useState('')
   const [department,setDepartment] = useState('General')
   const [teamCredits,setTeamCredits] = useState(10)
-  const [members,setMembers] = useState(['','', '','',''])
+  const [members,setMembers] = useState(['','',''])
   const [accountMessage,setAccountMessage] = useState('')
   const [criterionTitle,setCriterionTitle] = useState('')
   const [criterionDescription,setCriterionDescription] = useState('')
@@ -444,7 +505,7 @@ function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?
     try {
       await post('/api/admin/users',{username:newUsername.trim(),password:newPassword,role:newRole,displayName:displayName.trim(),teamCode:newTeamCode,teamName:newRole==='team'?teamName.trim():undefined,department:newRole==='team'?department:'General',credits:newRole==='team'?teamCredits:10,members:newRole==='team'?members:[]})
       setCredentialRefreshKey(key=>key+1)
-      setNewUsername(''); setNewPassword(''); setDisplayName(''); setMembers(['','','','','']); setAccountMessage('Credential issued and saved')
+      setNewUsername(''); setNewPassword(''); setDisplayName(''); setMembers(['','','']); setAccountMessage('Credential issued and saved')
     } catch (error:any) { setAccountMessage(error.message) }
   }
 
@@ -514,7 +575,7 @@ function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?
         {newRole==='team'&&<div className="team-issuance-fields">
           <div className="form-grid"><label>Team name<input value={teamName} onChange={e=>setTeamName(e.target.value)} placeholder="Team A"/></label><label>Department<input value={department} onChange={e=>setDepartment(e.target.value)} placeholder="General"/></label></div>
           <label>Starting credits<input type="number" min="0" value={teamCredits} onChange={e=>setTeamCredits(Number(e.target.value))}/></label>
-          <div className="member-editor"><div className="member-editor-heading"><span>Team members</span><div><button type="button" onClick={()=>{if(members.length>5)setMembers(members.slice(0,-1))}} disabled={members.length<=5}>−</button><strong>{members.length}</strong><button type="button" onClick={()=>{if(members.length<6)setMembers([...members,''])}} disabled={members.length>=6}>+</button></div></div><div className="member-input-grid">{members.map((name,index)=><label key={index}>Member {index+1}<input value={name} onChange={e=>setMembers(members.map((member,memberIndex)=>memberIndex===index?e.target.value:member))} placeholder={`Member ${index+1} name`}/></label>)}</div></div>
+          <div className="member-editor"><div className="member-editor-heading"><span>Team members (3–5)</span><div><button type="button" onClick={()=>{if(members.length>3)setMembers(members.slice(0,-1))}} disabled={members.length<=3} aria-label="Remove team member">−</button><strong>{members.length}</strong><button type="button" onClick={()=>{if(members.length<5)setMembers([...members,''])}} disabled={members.length>=5} aria-label="Add team member">+</button></div></div><div className="member-input-grid">{members.map((name,index)=><label key={index}>Member {index+1}<input value={name} onChange={e=>setMembers(members.map((member,memberIndex)=>memberIndex===index?e.target.value:member))} placeholder={`Member ${index+1} name`}/></label>)}</div></div>
         </div>}
         {accountMessage&&<div className="notice">{accountMessage}</div>}
         <button className="primary full" onClick={createAccount}>Issue & store credential <ShieldCheck size={15}/></button>
@@ -577,17 +638,13 @@ function Metric({icon,label,value,tone}:{icon:React.ReactNode;label:string;value
 }
 
 function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?:any)=>Promise<void>;sessionToken:string}) {
-  const resetScope=async(scope:string,label:string)=>{
-    if(!window.confirm(`Reset ${label}? This action cannot be undone.`)) return
-    await post(`/api/reset/${scope}`,{})
-  }
-
   const [tab,setTab] = useState('Case Content')
   const [title,setTitle] = useState(state.settings.case_title)
   const [study,setStudy] = useState(state.settings.case_study)
   const [vaultTitle,setVaultTitle] = useState('')
   const [vaultDetail,setVaultDetail] = useState('')
   const [vaultCost,setVaultCost] = useState(4)
+  const [vaultDepartment,setVaultDepartment] = useState('General')
   const [teamCode,setTeamCode] = useState('E')
   const [teamName,setTeamName] = useState('Team E')
   const [department,setDepartment] = useState('Special Operations')
@@ -600,6 +657,24 @@ function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:strin
   const [teamQuestionMessage,setTeamQuestionMessage] = useState('')
   const [caseVaultMessage,setCaseVaultMessage] = useState('')
   const [missionText,setMissionText] = useState(state.event.mission_update)
+  const teamCodes=state.teams.map(team=>team.code).join('|')
+  const assignedTeamQuestion=state.teamQuestions.find(item=>item.team_code===questionTeam)?.question || ''
+
+  const refreshCaseConfiguration=async()=>{
+    const response=await fetch(`${API}/api/state`)
+    if(!response.ok) throw new Error('Could not reload the reset case configuration')
+    const nextState:State=await response.json()
+    setTitle(nextState.settings.case_title)
+    setStudy(nextState.settings.case_study)
+    setTeamQuestion('')
+    setTeamCaseExtension('')
+  }
+
+  const resetScope=async(scope:string,label:string)=>{
+    if(!window.confirm(`Reset ${label}? This action cannot be undone.`)) return
+    await post(`/api/reset/${scope}`,{})
+    if(scope==='case') await refreshCaseConfiguration()
+  }
 
   const clearCaseAndVault=async()=>{
     const confirmed=window.confirm('Reset the complete case configuration to its defaults, clear all team questions and confidential extensions, and permanently delete every Data Vault item and purchase record?')
@@ -608,13 +683,7 @@ function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:strin
     try {
       await post('/api/reset/case',{})
       await post('/api/reset/vault',{})
-      const response=await fetch(`${API}/api/state`)
-      const nextState:State=await response.json()
-      if(!response.ok) throw new Error('Could not reload the reset case configuration')
-      setTitle(nextState.settings.case_title)
-      setStudy(nextState.settings.case_study)
-      setTeamQuestion('')
-      setTeamCaseExtension('')
+      await refreshCaseConfiguration()
       setCaseVaultMessage('Case configuration reset; all Data Vault items and purchase records were cleared.')
     } catch(error:any) {
       setCaseVaultMessage(`Clear operation incomplete: ${error.message}. Check the case and Data Vault before retrying.`)
@@ -662,16 +731,16 @@ function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:strin
   },[questionTeam,sessionToken])
 
   useEffect(() => {
-    if (!state.teams.length) {
+    const availableTeamCodes=teamCodes ? teamCodes.split('|') : []
+    if (!availableTeamCodes.length) {
       setQuestionTeam('')
       setTeamQuestion('')
       return
     }
-    const exists = state.teams.some(team => team.code === questionTeam)
-    const nextCode = exists ? questionTeam : state.teams[0].code
-    setQuestionTeam(nextCode)
-    setTeamQuestion(state.teamQuestions.find(item => item.team_code === nextCode)?.question || '')
-  }, [state.teams, state.teamQuestions])
+    const nextCode = availableTeamCodes.includes(questionTeam) ? questionTeam : availableTeamCodes[0]
+    if(nextCode!==questionTeam) setQuestionTeam(nextCode)
+    setTeamQuestion(assignedTeamQuestion)
+  }, [teamCodes,questionTeam,assignedTeamQuestion])
 
   return <>
     <div className="tab-row"><button className={tab==='Case Content'?'tab active':'tab'} onClick={()=>setTab('Case Content')}>Case Content</button><button className={tab==='Teams'?'tab active':'tab'} onClick={()=>setTab('Teams')}>Teams</button><button className={tab==='Data Vault'?'tab active':'tab'} onClick={()=>setTab('Data Vault')}>Data Vault</button><button className={tab==='Results'?'tab active':'tab'} onClick={()=>setTab('Results')}>Results</button></div>
@@ -693,7 +762,7 @@ function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:strin
         <button className="primary" onClick={addTeam}>Add team <Users size={15}/></button>
       </section>
     </div>}
-    {tab==='Data Vault'&&<div className="content-grid"><section className="panel form-panel"><div className="panel-heading"><div><span className="tiny-label">VAULT ITEM</span><h3>Add restricted evidence</h3></div></div><label>Title<input value={vaultTitle} onChange={e=>setVaultTitle(e.target.value)}/></label><label>Information detail<textarea value={vaultDetail} onChange={e=>setVaultDetail(e.target.value)}/></label><div className="form-grid"><label>Cost<input type="number" value={vaultCost} onChange={e=>setVaultCost(Number(e.target.value))}/></label><label>Department<select><option>General</option><option>Cybersecurity</option><option>Operations</option></select></label></div><button className="primary" onClick={()=>post('/api/vault',{title:vaultTitle,detail:vaultDetail,cost:vaultCost,reliability:'UNVERIFIED',department:'General'})}>Publish vault item <Archive size={15}/></button></section><section className="panel"><div className="panel-heading"><div><span className="tiny-label">CATALOGUE</span><h3>Current items</h3></div><button className="reset-button" onClick={()=>resetScope('vault','the Data Vault')}><RotateCcw size={13}/>Reset vault</button></div><div className="catalogue">{state.vault.map(v=><div key={v.id}><Database size={14}/><strong>{v.title}</strong><span>{v.cost} cr</span></div>)}</div></section></div>}
+    {tab==='Data Vault'&&<div className="content-grid"><section className="panel form-panel"><div className="panel-heading"><div><span className="tiny-label">VAULT ITEM</span><h3>Add restricted evidence</h3></div></div><label>Title<input value={vaultTitle} onChange={e=>setVaultTitle(e.target.value)}/></label><label>Information detail<textarea value={vaultDetail} onChange={e=>setVaultDetail(e.target.value)}/></label><div className="form-grid"><label>Cost<input type="number" value={vaultCost} onChange={e=>setVaultCost(Number(e.target.value))}/></label><label>Department<select value={vaultDepartment} onChange={e=>setVaultDepartment(e.target.value)}><option>General</option><option>Cybersecurity</option><option>Operations</option></select></label></div><button className="primary" onClick={()=>post('/api/vault',{title:vaultTitle,detail:vaultDetail,cost:vaultCost,reliability:'UNVERIFIED',department:vaultDepartment})}>Publish vault item <Archive size={15}/></button></section><section className="panel"><div className="panel-heading"><div><span className="tiny-label">CATALOGUE</span><h3>Current items</h3></div><button className="reset-button" onClick={()=>resetScope('vault','the Data Vault')}><RotateCcw size={13}/>Reset vault</button></div><div className="catalogue">{state.vault.map(v=><div key={v.id}><Database size={14}/><strong>{v.title}</strong><span>{v.cost} cr</span></div>)}</div></section></div>}
     {tab==='Results'&&<div className="content-grid results-grid"><section className="panel"><div className="panel-heading"><div><span className="tiny-label">TEAM RESULTS</span><h3>Final judging board</h3></div></div><div className="results-list">{[...state.teams].sort((a,b)=>getTeamResult(state,b.code).average-getTeamResult(state,a.code).average).map(team=>{const result=getTeamResult(state,team.code);const judges=getTeamJudgeResults(state,team.code);return <details className="result-row" key={team.code}><summary className="result-row-summary"><div className="team-badge">{team.code}</div><div className="result-team"><strong>{team.name}</strong><span>{result.submission?formatSubmissionTime(result.submission.submitted_at):'Not submitted'} · {team.credits} credits left · {result.judgeCount} judges</span></div><div className="result-scores"><b>{result.average ? result.average.toFixed(2) : '—'}</b><span>average / 5</span></div><div className="criterion-result-list">{state.judgingCriteria.map(criterion=>{const score=result.scores.find(item=>item.criterion_id===criterion.id);return <span key={criterion.id}>{criterion.title}: <strong>{score?.judgeCount ? `${score.score.toFixed(2)}/5 · ${score.judgeCount} judges` : '—'}</strong></span>})}</div><span className="result-expand-label">Details</span></summary><div className="result-details"><section className="result-submission"><h4>Team submission</h4>{result.submission?<><p><strong>Decision</strong>{result.submission.decision||'No decision submitted.'}</p><p><strong>Supporting evidence</strong>{result.submission.evidence||'No evidence submitted.'}</p><p><strong>Risk assessment</strong>{result.submission.risks||'No risk assessment submitted.'}</p><span className="result-submitted-at">Submitted {formatSubmissionTime(result.submission.submitted_at)}</span></>:<p>No submission has been made by this team.</p>}</section><section className="result-judge-breakdown"><h4>Scores by judge</h4>{judges.length?<div className="result-score-table-wrap"><table className="result-score-table"><thead><tr><th scope="col">Judge</th>{state.judgingCriteria.map(criterion=><th scope="col" key={criterion.id}>{criterion.title}</th>)}<th scope="col">Total</th></tr></thead><tbody>{judges.map(judge=>{const scored=judge.scores.filter(item=>item.score!==undefined);const total=scored.reduce((sum,item)=>sum+(item.score??0),0);return <tr key={judge.username}><th scope="row">{judge.displayName}</th>{judge.scores.map(score=><td key={score.criterion_id}>{score.score===undefined?'—':`${score.score} / 5`}</td>)}<td>{state.judgingCriteria.length?`${total} / ${state.judgingCriteria.length*5}`:'—'}</td></tr>})}</tbody></table></div>:<p>No judge scores have been submitted yet.</p>}</section></div></details>})}</div></section></div>}
   </>
 }
