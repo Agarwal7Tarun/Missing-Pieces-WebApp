@@ -2,17 +2,73 @@ const express = require('express');
 const cors = require('cors');
 const Database = require('better-sqlite3');
 const path = require('path');
+const fs = require('fs');
 const crypto = require('crypto');
 const http = require('http');
 const { Server } = require('socket.io');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' } });
-const db = new Database(path.join(__dirname, 'missing_pieces.sqlite'));
+const isProduction = process.env.NODE_ENV === 'production';
+const allowedOrigins = (process.env.CORS_ORIGINS || (isProduction ? '' : 'http://localhost:5173,http://127.0.0.1:5173'))
+  .split(',').map(origin => origin.trim()).filter(Boolean);
+const corsOptions = {
+  origin(origin,callback) { callback(null,Boolean(origin && allowedOrigins.includes(origin))); },
+};
+const matchesRequestOrigin = (origin,host,protocol) => {
+  try {
+    return new URL(origin).origin === `${protocol}://${host}`;
+  } catch {
+    return false;
+  }
+};
+const io = new Server(server, {
+  cors:corsOptions,
+  allowRequest(req,callback) {
+    const origin=req.headers.origin;
+    if (!origin) return callback(null,true);
+    const protocol=(req.headers['x-forwarded-proto'] || (req.connection.encrypted?'https':'http')).split(',')[0].trim();
+    return callback(null,matchesRequestOrigin(origin,req.headers.host,protocol) || allowedOrigins.includes(origin));
+  },
+});
+const databasePath = path.resolve(process.env.DB_PATH || path.join(__dirname, 'missing_pieces.sqlite'));
+fs.mkdirSync(path.dirname(databasePath), { recursive:true });
+const db = new Database(databasePath);
+db.pragma('journal_mode = WAL');
+db.pragma('busy_timeout = 5000');
 
-app.use(cors());
+app.disable('x-powered-by');
+app.set('trust proxy',process.env.TRUST_PROXY==='true' ? 1 : false);
+app.use((req,res,next) => {
+  res.setHeader('X-Content-Type-Options','nosniff');
+  res.setHeader('X-Frame-Options','DENY');
+  res.setHeader('Referrer-Policy','no-referrer');
+  next();
+});
+app.use((req,res,next) => {
+  const origin=req.get('origin');
+  if (!origin) return next();
+  const protocol=(req.get('x-forwarded-proto') || req.protocol).split(',')[0].trim();
+  if (matchesRequestOrigin(origin,req.get('host'),protocol)) return next();
+  if (!allowedOrigins.includes(origin)) return res.status(403).json({ error:'Origin is not allowed' });
+  return cors(corsOptions)(req,res,next);
+});
 app.use(express.json({ limit: '5mb' }));
+
+const hashPassword = password => {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return `scrypt$${salt}$${crypto.scryptSync(password,salt,64).toString('hex')}`;
+};
+const isPasswordHash = value => typeof value === 'string' && value.startsWith('scrypt$');
+const verifyPassword = (password,stored) => {
+  if (isPasswordHash(stored)) {
+    const [,salt,expected] = stored.split('$');
+    const actual = crypto.scryptSync(password,salt,64);
+    const expectedBuffer = Buffer.from(expected,'hex');
+    return expectedBuffer.length === actual.length && crypto.timingSafeEqual(actual,expectedBuffer);
+  }
+  return typeof stored === 'string' && stored === password;
+};
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS event (id INTEGER PRIMARY KEY, name TEXT, status TEXT, elapsed INTEGER, duration INTEGER, mission_update TEXT, credit_transfer_enabled INTEGER NOT NULL DEFAULT 1, vault_unlocked INTEGER NOT NULL DEFAULT 1);
@@ -32,9 +88,22 @@ CREATE TABLE IF NOT EXISTS team_case_extensions (team_code TEXT PRIMARY KEY, cas
 CREATE TABLE IF NOT EXISTS judging_criteria (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT, display_order INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS team_scores (team_code TEXT NOT NULL, criterion_id INTEGER NOT NULL, judged_by TEXT NOT NULL, score INTEGER NOT NULL, updated_at TEXT, PRIMARY KEY(team_code, criterion_id, judged_by));
 `);
+db.exec(`
+CREATE TABLE IF NOT EXISTS team_security_violations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  team_code TEXT,
+  violation_type TEXT NOT NULL,
+  detected_at TEXT NOT NULL
+);
+`);
 const userColumns = db.prepare('PRAGMA table_info(users)').all().map(column => column.name);
 if (!userColumns.includes('display_name')) db.exec('ALTER TABLE users ADD COLUMN display_name TEXT');
 if (!userColumns.includes('active')) db.exec('ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1');
+if (!userColumns.includes('locked')) db.exec('ALTER TABLE users ADD COLUMN locked INTEGER NOT NULL DEFAULT 0');
+if (!userColumns.includes('lock_reason')) db.exec('ALTER TABLE users ADD COLUMN lock_reason TEXT');
+if (!userColumns.includes('lock_count')) db.exec('ALTER TABLE users ADD COLUMN lock_count INTEGER NOT NULL DEFAULT 0');
+if (!userColumns.includes('locked_at')) db.exec('ALTER TABLE users ADD COLUMN locked_at TEXT');
 
 const eventColumns = db.prepare('PRAGMA table_info(event)').all().map(column => column.name);
 if (!eventColumns.includes('mission_update_id')) db.exec('ALTER TABLE event ADD COLUMN mission_update_id INTEGER DEFAULT 0');
@@ -57,8 +126,26 @@ if (!db.prepare('SELECT 1 FROM teams').get()) {
 }
 db.prepare("DELETE FROM teams WHERE (code=? AND name=? AND department=?) OR (code=? AND name=? AND department=?) OR (code=? AND name=? AND department=?) OR (code=? AND name=? AND department=? )")
   .run('A','Team A','Weather & Customer Intelligence','B','Team B','Infrastructure & Government','C','Team C','Cybersecurity & Finance','D','Team D','Social, Operations & AI');
-const adminUser = db.prepare("SELECT id FROM users WHERE username='admin'").get();
-if (!adminUser) db.prepare('INSERT INTO users (username,password,role,team_code,display_name) VALUES (?,?,?,?,?)').run('admin','admin123','admin',null,'Master Admin');
+const adminUsername = process.env.ADMIN_USERNAME || 'admin';
+const configuredAdminPassword = process.env.ADMIN_PASSWORD || (!isProduction ? 'admin123' : '');
+if (isProduction && configuredAdminPassword && configuredAdminPassword.length<12) {
+  throw new Error('ADMIN_PASSWORD must contain at least 12 characters');
+}
+if (!db.prepare("SELECT id FROM users WHERE role='admin' AND active=1").get()) {
+  if (!configuredAdminPassword) throw new Error('Set ADMIN_PASSWORD before starting production without an active Admin account');
+  db.prepare('INSERT INTO users (username,password,role,team_code,display_name) VALUES (?,?,?,?,?)')
+    .run(adminUsername,hashPassword(configuredAdminPassword),'admin',null,'Master Admin');
+}
+const defaultAdmin = db.prepare("SELECT id,password FROM users WHERE username='admin' AND role='admin'").get();
+if (isProduction && defaultAdmin?.password==='admin123') {
+  if (!process.env.ADMIN_PASSWORD) throw new Error('Set ADMIN_PASSWORD to replace the insecure default Admin password');
+  db.prepare('UPDATE users SET password=? WHERE id=?').run(hashPassword(process.env.ADMIN_PASSWORD),defaultAdmin.id);
+}
+for (const user of db.prepare('SELECT id,password FROM users').all()) {
+  if (!isPasswordHash(user.password)) {
+    db.prepare('UPDATE users SET password=? WHERE id=?').run(hashPassword(String(user.password)),user.id);
+  }
+}
 if (!db.prepare('SELECT 1 FROM vault').get()) {
   const insert = db.prepare('INSERT INTO vault (title,detail,cost,reliability,department) VALUES (?,?,?,?,?)');
   insert.run('Weather Risk Brief','Storm conditions may affect two distribution centres within the next six hours.','4','UNVERIFIED','Weather & Customer');
@@ -89,13 +176,57 @@ const clearTeamCaseExtensions = () => {
 };
 const requestSession = req => {
   const sessionToken = req.get('authorization')?.replace(/^Bearer\s+/i,'');
-  return sessionToken ? activeSessions.get(sessionToken) : null;
+  const session = sessionToken ? activeSessions.get(sessionToken) : null;
+  if (!session) return null;
+  if (session.expiresAt <= Date.now() || !db.prepare('SELECT 1 FROM users WHERE id=? AND active=1').get(session.userId)) {
+    activeSessions.delete(sessionToken);
+    return null;
+  }
+  return session;
 };
+app.use('/api', (req,res,next) => {
+  res.setHeader('Cache-Control','no-store');
+  next();
+});
+app.use('/api', (req,res,next) => {
+  if (req.method !== 'POST' || req.path === '/login') return next();
+  const session = requestSession(req);
+  if (!session) return res.status(401).json({ error:'A valid login is required' });
+  const pathName = req.path;
+  let allowed = [];
+  if (pathName === '/logout') allowed = ['admin','organizer','judge','team'];
+  else if (pathName === '/event/control' || pathName.startsWith('/admin/')) allowed = ['admin'];
+  else if (pathName === '/event/update' || pathName === '/settings' || pathName === '/teams' ||
+      pathName.startsWith('/teams/') || pathName === '/vault' || pathName === '/team-questions') allowed = ['admin','organizer'];
+  else if (pathName.startsWith('/reset/')) {
+    const scope = pathName.slice('/reset/'.length);
+    allowed = ['admin'];
+    if (['case','vault','teams','logs','submissions'].includes(scope)) allowed.push('organizer');
+  } else if (pathName.startsWith('/judging-criteria')) allowed = ['admin'];
+  else if (pathName === '/team-scores') allowed = ['judge'];
+  else if (pathName === '/team-security/violation') allowed = ['team'];
+  else if (/^\/vault\/[^/]+\/purchase$/.test(pathName)) allowed = ['team'];
+  else if (['/transfer','/invites','/messages','/submission-draft','/submissions'].includes(pathName) ||
+      /^\/invites\/[^/]+\/status$/.test(pathName)) allowed = ['team'];
+  else return res.status(404).json({ error:'Unknown API operation' });
+  if (!allowed.includes(session.role)) return res.status(403).json({ error:`This operation requires ${allowed.join(' or ')} access` });
+  const originalJson = res.json.bind(res);
+  res.json = data => {
+    if (data && data.event && data.teams) {
+      const projected = snapshotForSession(session);
+      if (data.issuedCredential) projected.issuedCredential = data.issuedCredential;
+      return originalJson(projected);
+    }
+    return originalJson(data);
+  };
+  req.session = session;
+  next();
+});
 const snapshot = () => ({
   event: eventRow(),
   settings: settingsRow(),
   teams: db.prepare('SELECT * FROM teams ORDER BY code').all(),
-  users: db.prepare('SELECT id, username, role, team_code, display_name, active FROM users ORDER BY role, username').all(),
+  users: db.prepare('SELECT id, username, role, team_code, display_name, active, locked, lock_reason, lock_count, locked_at FROM users ORDER BY role, username').all(),
   teamMembers: db.prepare('SELECT team_code, member_name, member_order FROM team_members ORDER BY team_code, member_order').all(),
   vault: db.prepare('SELECT id,title,cost,reliability,department FROM vault WHERE active=1').all(),
   invites: db.prepare('SELECT * FROM invites ORDER BY id DESC').all(),
@@ -107,23 +238,137 @@ const snapshot = () => ({
   judgingCriteria: db.prepare('SELECT id,title,description,display_order,active FROM judging_criteria WHERE active=1 ORDER BY display_order,id').all(),
   teamScores: db.prepare('SELECT team_code,criterion_id,score,judged_by,updated_at FROM team_scores').all(),
 });
-const emitState = () => io.emit('state', snapshot());
+const snapshotForSession = session => {
+  const state = snapshot();
+  if (!session) return { event:state.event };
+  if (session.role === 'admin' || session.role === 'organizer') return state;
+  if (session.role === 'judge') {
+    return {
+      event:state.event,settings:state.settings,
+      teams:state.teams.map(({code,name,department,credits})=>({code,name,department,credits})),
+      submissions:state.submissions,judgingCriteria:state.judgingCriteria,
+      teamScores:state.teamScores.filter(item=>item.judged_by===session.username)
+    };
+  }
+  const code = session.teamCode;
+  return {
+    event:state.event,settings:state.settings,
+    teams:state.teams.map(({code,name,department,credits})=>({code,name,department,credits})),
+    teamMembers:state.teamMembers.filter(item=>item.team_code===code),
+    vault:state.vault, invites:state.invites.filter(item=>item.from_team===code||item.to_team===code),
+    messages:state.messages,
+    transactions:state.transactions.filter(item=>item.from_team===code||item.to_team===code),
+    submissions:state.submissions.filter(item=>item.team_code===code),
+    purchases:state.purchases.filter(item=>item.team_code===code),
+    teamQuestions:state.teamQuestions.filter(item=>item.team_code===code),
+    judgingCriteria:state.judgingCriteria,
+    teamScores:state.teamScores.filter(item=>item.team_code===code)
+  };
+};
+const emitState = () => {
+  for (const socket of io.sockets.sockets.values()) {
+    const session = requestSession({get:()=>socket.data.sessionToken ? `Bearer ${socket.data.sessionToken}` : ''});
+    if (socket.data.sessionToken && !session) {
+      socket.emit('sessionExpired');
+      if (socket.data.teamExtensionCode) socket.leave(`team-extension:${socket.data.teamExtensionCode}`);
+      delete socket.data.teamExtensionCode;
+      delete socket.data.teamExtensionUserId;
+      delete socket.data.sessionUserId;
+      delete socket.data.sessionToken;
+    }
+    socket.emit('state', snapshotForSession(session));
+  }
+};
+setInterval(() => {
+  const now=Date.now();
+  for (const [token,session] of activeSessions) {
+    if (session.expiresAt<=now) activeSessions.delete(token);
+  }
+  for (const socket of io.sockets.sockets.values()) {
+    if (!socket.data.sessionToken || activeSessions.has(socket.data.sessionToken)) continue;
+    socket.emit('sessionExpired');
+    if (socket.data.teamExtensionCode) socket.leave(`team-extension:${socket.data.teamExtensionCode}`);
+    delete socket.data.teamExtensionCode;
+    delete socket.data.teamExtensionUserId;
+    delete socket.data.sessionUserId;
+    delete socket.data.sessionToken;
+    socket.emit('state',snapshotForSession(null));
+  }
+},60*1000).unref();
 
+const loginAttempts = new Map();
 app.post('/api/login', (req,res) => {
+  const ip = req.ip;
+  const attempt = loginAttempts.get(ip) || { count:0, since:Date.now() };
+  if (Date.now()-attempt.since > 15*60*1000) { attempt.count=0; attempt.since=Date.now(); }
+  if (attempt.count>=10) return res.status(429).json({ error:'Too many login attempts. Try again in 15 minutes.' });
   const { username, password, role } = req.body;
-  const user = db.prepare('SELECT * FROM users WHERE username=? AND password=?').get(username,password);
-  if (!user) return res.status(401).json({ error:'Invalid credentials' });
+  const user = db.prepare('SELECT * FROM users WHERE username=?').get(username);
+  if (!user || typeof password !== 'string' || !verifyPassword(password,user.password)) {
+    attempt.count++;
+    loginAttempts.set(ip,attempt);
+    return res.status(401).json({ error:'Invalid credentials' });
+  }
+  loginAttempts.delete(ip);
+  if (!isPasswordHash(user.password)) db.prepare('UPDATE users SET password=? WHERE id=?').run(hashPassword(password),user.id);
   if (!user.active) return res.status(403).json({ error:'This account is deactivated' });
+  if (user.locked) return res.status(423).json({ error:`This Team profile is locked: ${user.lock_reason || 'a tab-switch violation was detected'}` });
   if (role && user.role !== role) return res.status(403).json({ error:`Credentials do not have the ${role} role` });
   if (user.role === 'team' && !user.team_code) return res.status(403).json({ error:'Team account is missing a team assignment' });
   if (user.role === 'team' && !isEventTimerRunning()) {
     return res.status(403).json({ error:'Team accounts can sign in only while the event timer is running' });
   }
   const sessionToken = crypto.randomBytes(32).toString('hex');
-  activeSessions.set(sessionToken,{userId:user.id,username:user.username,role:user.role,teamCode:user.team_code});
+  activeSessions.set(sessionToken,{userId:user.id,username:user.username,role:user.role,teamCode:user.team_code,expiresAt:Date.now()+8*60*60*1000});
   res.json({ username:user.username, displayName:user.display_name, role:user.role, teamCode:user.team_code, sessionToken });
 });
-app.get('/api/state', (req,res) => res.json(snapshot()));
+app.post('/api/logout', (req,res) => {
+  const token=req.get('authorization')?.replace(/^Bearer\s+/i,'');
+  activeSessions.delete(token);
+  for (const socket of io.sockets.sockets.values()) {
+    if (socket.data.sessionToken!==token) continue;
+    if (socket.data.teamExtensionCode) socket.leave(`team-extension:${socket.data.teamExtensionCode}`);
+    delete socket.data.teamExtensionCode;
+    delete socket.data.teamExtensionUserId;
+    delete socket.data.sessionUserId;
+    delete socket.data.sessionToken;
+    socket.emit('state',snapshotForSession(null));
+  }
+  res.json({ok:true});
+});
+app.post('/api/team-security/violation', (req,res) => {
+  const session = req.session;
+  const violationType = String(req.body.type || '').trim();
+  if (!['tab_hidden','window_blur','fullscreen_exit'].includes(violationType)) {
+    return res.status(400).json({ error:'Unknown tab security violation' });
+  }
+  const detectedAt = new Date().toISOString();
+  db.prepare('INSERT INTO team_security_violations (user_id,team_code,violation_type,detected_at) VALUES (?,?,?,?)')
+    .run(session.userId,session.teamCode,violationType,detectedAt);
+  const lockReason = violationType === 'tab_hidden'
+    ? 'Tab switch or hidden window detected'
+    : violationType === 'fullscreen_exit'
+      ? 'Fullscreen mode exited'
+      : 'Window focus was lost';
+  db.prepare('UPDATE users SET locked=1,lock_reason=?,lock_count=lock_count+1,locked_at=? WHERE id=?')
+    .run(lockReason,detectedAt,session.userId);
+  for (const [token,activeSession] of activeSessions) {
+    if (activeSession.userId===session.userId) activeSessions.delete(token);
+  }
+  for (const socket of io.sockets.sockets.values()) {
+    if (socket.data.sessionUserId===session.userId) {
+      socket.emit('accountLocked',{reason:lockReason});
+      if (socket.data.teamExtensionCode) socket.leave(`team-extension:${socket.data.teamExtensionCode}`);
+      delete socket.data.teamExtensionCode;
+      delete socket.data.teamExtensionUserId;
+      delete socket.data.sessionUserId;
+      delete socket.data.sessionToken;
+    }
+  }
+  emitState();
+  res.json({locked:true,reason:lockReason});
+});
+app.get('/api/state', (req,res) => res.json(snapshotForSession(requestSession(req))));
 app.get('/api/team-vault/:code', (req,res) => {
   const session = requestSession(req);
   if (!session || session.role !== 'team') {
@@ -165,8 +410,8 @@ app.get('/api/team-case-extensions/:code', (req,res) => {
 
 app.post('/api/event/control', (req,res) => {
   const { action } = req.body;
-  const e = eventRow();
-  if (action === 'start') db.prepare('UPDATE event SET status=? WHERE id=1').run(e.status === 'paused' ? 'running' : 'running');
+  if (!['start','pause','end','reset'].includes(action)) return res.status(400).json({ error:'Unknown event control action' });
+  if (action === 'start') db.prepare('UPDATE event SET status=? WHERE id=1').run('running');
   if (action === 'pause') db.prepare('UPDATE event SET status=? WHERE id=1').run('paused');
   if (action === 'end') db.prepare('UPDATE event SET status=? WHERE id=1').run('ended');
   if (action === 'reset') db.prepare('UPDATE event SET elapsed=0,status=?,mission_update_id=0 WHERE id=1').run('ready');
@@ -175,6 +420,13 @@ app.post('/api/event/control', (req,res) => {
 
 app.post('/api/event/update', (req,res) => {
   const { elapsed, mission_update } = req.body;
+  if (elapsed === undefined && mission_update === undefined) return res.status(400).json({ error:'An event update is required' });
+  if (elapsed !== undefined && (!Number.isSafeInteger(elapsed) || elapsed<0 || elapsed>eventRow().duration)) {
+    return res.status(400).json({ error:'Elapsed time must be a whole number within the event duration' });
+  }
+  if (mission_update !== undefined && (typeof mission_update!=='string' || mission_update.length>5000)) {
+    return res.status(400).json({ error:'Mission update must be text no longer than 5000 characters' });
+  }
   if (elapsed !== undefined) db.prepare('UPDATE event SET elapsed=? WHERE id=1').run(elapsed);
   if (mission_update !== undefined) {
     db.prepare('UPDATE event SET mission_update=?,mission_update_id=mission_update_id+1 WHERE id=1').run(mission_update);
@@ -224,6 +476,7 @@ app.post('/api/admin/trading-controls', (req,res) => {
 
 app.post('/api/admin/credit', (req,res) => {
   const { code, amount, action } = req.body;
+  if (!['set','add'].includes(action) || !Number.isSafeInteger(amount) || amount<0) return res.status(400).json({ error:'Credit amount and action are invalid' });
   const team = db.prepare('SELECT * FROM teams WHERE code=?').get(code);
   if (!team) return res.status(404).json({ error:'Team not found' });
   const delta = action === 'set' ? Number(amount) - team.credits : Number(amount);
@@ -235,6 +488,10 @@ app.post('/api/admin/credit', (req,res) => {
 
 app.post('/api/settings', (req,res) => {
   const { case_title, case_study, question } = req.body;
+  if (typeof case_title!=='string' || typeof case_study!=='string' || case_title.length>300 || case_study.length>50000 ||
+      (question!==undefined && (typeof question!=='string' || question.length>5000))) {
+    return res.status(400).json({ error:'Case title, study, or question is invalid or too long' });
+  }
   const current = db.prepare('SELECT question FROM settings WHERE id=1').get();
   db.prepare('UPDATE settings SET case_title=?,case_study=?,question=? WHERE id=1')
     .run(case_title,case_study,question !== undefined ? question : current.question);
@@ -245,16 +502,21 @@ app.post('/api/teams', (req,res) => {
   const { code,name,department,credits } = req.body;
   const normalizedCode = String(code || '').trim().toUpperCase();
   if (!normalizedCode || !name || !department) return res.status(400).json({ error:'Code, name, and department are required' });
+  if ([name,department].some(value=>typeof value!=='string') || !Number.isSafeInteger(Number(credits ?? 10)) || Number(credits ?? 10)<0) {
+    return res.status(400).json({ error:'Team name, department, or starting credits are invalid' });
+  }
   const existing = db.prepare('SELECT id FROM teams WHERE code=?').get(normalizedCode);
   if (existing) return res.status(409).json({ error:'Team code already exists' });
-  db.prepare('INSERT INTO teams (code,name,department,credits) VALUES (?,?,?,?)').run(normalizedCode,name,department,credits ?? 10);
   const username = `team${normalizedCode.toLowerCase()}`;
-  const password = `${normalizedCode.toLowerCase()}1234`;
-  if (!db.prepare('SELECT id FROM users WHERE username=?').get(username)) {
+  if (db.prepare('SELECT id FROM users WHERE username=?').get(username)) return res.status(409).json({ error:'Generated team username already exists; choose a different team code' });
+  const password = crypto.randomBytes(18).toString('base64url');
+  const createTeam = db.transaction(() => {
+    db.prepare('INSERT INTO teams (code,name,department,credits) VALUES (?,?,?,?)').run(normalizedCode,name.trim(),department.trim(),Number(credits ?? 10));
     db.prepare('INSERT INTO users (username,password,role,team_code,display_name) VALUES (?,?,?,?,?)')
-      .run(username,password,'team',normalizedCode,name);
-  }
-  emitState(); res.json(snapshot());
+      .run(username,hashPassword(password),'team',normalizedCode,name.trim());
+  });
+  createTeam();
+  emitState(); res.json({...snapshot(),issuedCredential:{username,password}});
 });
 app.post('/api/teams/:code/remove', (req,res) => {
   const code = String(req.params.code || '').toUpperCase();
@@ -282,15 +544,23 @@ app.post('/api/teams/:code', (req,res) => {
 
 app.post('/api/vault', (req,res) => {
   const { title,detail,cost,reliability,department } = req.body;
+  if ([title,detail,reliability,department].some(value=>typeof value!=='string') || !title.trim() ||
+      !Number.isSafeInteger(cost) || cost<0 || title.length>300 || detail.length>50000) {
+    return res.status(400).json({ error:'Vault item details or cost are invalid' });
+  }
   db.prepare('INSERT INTO vault (title,detail,cost,reliability,department) VALUES (?,?,?,?,?)').run(title,detail,cost,reliability,department);
   emitState(); res.json(snapshot());
 });
 app.post('/api/vault/:id/purchase', (req,res) => {
+  const session = requestSession(req);
+  if (!session || session.role!=='team' || String(req.body.teamCode || '').trim().toUpperCase()!==session.teamCode) {
+    return res.status(403).json({ error:'Teams can purchase Data Vault items only for their own account' });
+  }
   if (!eventRow().vault_unlocked) {
     return res.status(409).json({ error:'The Data Vault is locked by the Admin' });
   }
   const item = db.prepare('SELECT * FROM vault WHERE id=?').get(req.params.id);
-  const team = db.prepare('SELECT * FROM teams WHERE code=?').get(req.body.teamCode);
+  const team = db.prepare('SELECT * FROM teams WHERE code=?').get(session.teamCode);
   if (!item || !team) return res.status(404).json({ error:'Item or team not found' });
 
   const alreadyPurchased = db.prepare('SELECT id FROM purchased_items WHERE team_code=? AND vault_id=?').get(team.code,item.id);
@@ -302,9 +572,8 @@ app.post('/api/vault/:id/purchase', (req,res) => {
   db.prepare('INSERT INTO transactions (from_team,to_team,amount,note,created_at) VALUES (?,?,?,?,?)')
     .run(team.code,'DATA VAULT',item.cost,item.title,new Date().toISOString());
 
-  const nextState = snapshot();
-  io.emit('state', nextState);
-  res.json(nextState);
+  emitState();
+  res.json(snapshot());
 });
 
 app.post('/api/transfer', (req,res) => {
@@ -344,15 +613,27 @@ app.post('/api/transfer', (req,res) => {
 
 app.post('/api/invites', (req,res) => {
   const { from,to,slot } = req.body;
-  db.prepare('INSERT INTO invites (from_team,to_team,slot,status,created_at) VALUES (?,?,?,?,?)').run(from,to,slot,'pending',new Date().toISOString());
+  const sender = String(from || '').trim().toUpperCase();
+  const receiver = String(to || '').trim().toUpperCase();
+  if (!req.session.teamCode || sender!==req.session.teamCode || !db.prepare('SELECT 1 FROM teams WHERE code=?').get(receiver) || receiver===sender) {
+    return res.status(403).json({ error:'Teams can invite another team only from their own account' });
+  }
+  db.prepare('INSERT INTO invites (from_team,to_team,slot,status,created_at) VALUES (?,?,?,?,?)').run(sender,receiver,String(slot || ''),'pending',new Date().toISOString());
   emitState(); res.json(snapshot());
 });
 app.post('/api/invites/:id/status', (req,res) => {
-  db.prepare('UPDATE invites SET status=? WHERE id=?').run(req.body.status,req.params.id);
+  const status = req.body.status;
+  if (!['accepted','rejected'].includes(status)) return res.status(400).json({ error:'Invite status must be accepted or rejected' });
+  const invite = db.prepare('SELECT * FROM invites WHERE id=?').get(req.params.id);
+  if (!invite) return res.status(404).json({ error:'Invite not found' });
+  if (invite.to_team!==req.session.teamCode) return res.status(403).json({ error:'Only the invited team can respond to this invite' });
+  db.prepare('UPDATE invites SET status=? WHERE id=?').run(status,req.params.id);
   emitState(); res.json(snapshot());
 });
 app.post('/api/messages', (req,res) => {
-  db.prepare('INSERT INTO messages (team,content,created_at) VALUES (?,?,?)').run(req.body.team,req.body.content,new Date().toISOString());
+  if (String(req.body.team || '').trim().toUpperCase()!==req.session.teamCode) return res.status(403).json({ error:'Teams can post messages only as themselves' });
+  if (typeof req.body.content!=='string' || !req.body.content.trim()) return res.status(400).json({ error:'Message content is required' });
+  db.prepare('INSERT INTO messages (team,content,created_at) VALUES (?,?,?)').run(req.session.teamCode,req.body.content.trim(),new Date().toISOString());
   emitState(); res.json(snapshot());
 });
 app.get('/api/submission-draft', (req,res) => {
@@ -421,7 +702,9 @@ app.post('/api/admin/users', (req,res) => {
     return res.status(403).json({ error:'An Admin login is required to issue credentials' });
   }
   const { username,password,role,displayName,teamCode,teamName,department,credits,members } = req.body;
-  if (!username || !password || !role) return res.status(400).json({ error:'Username, password, and role are required' });
+  if (typeof username!=='string' || typeof password!=='string' || !username.trim() || !password || !role) return res.status(400).json({ error:'Username, password, and role are required' });
+  if (password.length<12) return res.status(400).json({ error:'Passwords must be at least 12 characters' });
+  if (username.trim().length>80 || password.length>256) return res.status(400).json({ error:'Username or password is too long' });
   if (!['admin','organizer','judge','team'].includes(role)) return res.status(400).json({ error:'Invalid role' });
   if (role === 'team' && (!teamName || !teamCode)) return res.status(400).json({ error:'Team name and team code are required' });
   const existing = db.prepare('SELECT id FROM users WHERE username=?').get(username);
@@ -442,8 +725,8 @@ app.post('/api/admin/users', (req,res) => {
   }
 
   db.prepare('INSERT INTO users (username,password,role,team_code,display_name) VALUES (?,?,?,?,?)')
-    .run(username,password,role,finalTeamCode,displayName || (role === 'team' ? teamName : null));
-  emitState(); res.json(snapshot());
+    .run(username.trim(),hashPassword(password),role,finalTeamCode,displayName || (role === 'team' ? teamName : null));
+  emitState(); res.json({...snapshot(),issuedCredential:{username:username.trim(),password}});
 });
 
 app.post('/api/admin/users/:id', (req,res) => {
@@ -468,9 +751,20 @@ app.post('/api/admin/users/:id', (req,res) => {
       : activeInput === false || activeInput === 0 || activeInput === '0'
         ? 0
         : null;
+  const lockedInput = req.body.locked;
+  const locked = lockedInput === undefined
+    ? user.locked
+    : lockedInput === true || lockedInput === 1 || lockedInput === '1'
+      ? 1
+      : lockedInput === false || lockedInput === 0 || lockedInput === '0'
+        ? 0
+        : null;
 
   if (!username) return res.status(400).json({ error:'Username is required' });
+  if (password && password.length<12) return res.status(400).json({ error:'Passwords must be at least 12 characters' });
+  if (password.length>256 || username.length>80) return res.status(400).json({ error:'Username or password is too long' });
   if (active === null) return res.status(400).json({ error:'Active status must be enabled or disabled' });
+  if (locked === null) return res.status(400).json({ error:'Locked status must be enabled or disabled' });
   if (db.prepare('SELECT 1 FROM users WHERE username=? AND id<>?').get(username,id)) {
     return res.status(409).json({ error:'Username already exists' });
   }
@@ -481,11 +775,17 @@ app.post('/api/admin/users/:id', (req,res) => {
   }
 
   const updateCredential = db.transaction(() => {
-    db.prepare('UPDATE users SET username=?,display_name=?,active=? WHERE id=?')
-      .run(username,displayName || null,active,id);
-    if (password) db.prepare('UPDATE users SET password=? WHERE id=?').run(password,id);
+    db.prepare(`UPDATE users SET username=?,display_name=?,active=?,locked=?,
+      lock_reason=CASE WHEN ?=0 THEN NULL ELSE lock_reason END,
+      locked_at=CASE WHEN ?=0 THEN NULL ELSE locked_at END
+      WHERE id=?`)
+      .run(username,displayName || null,active,locked,locked,locked,id);
+    if (password) db.prepare('UPDATE users SET password=? WHERE id=?').run(hashPassword(password),id);
   });
   updateCredential();
+  for (const [token,activeSession] of activeSessions) {
+    if (activeSession.userId===id && (password || username!==user.username)) activeSessions.delete(token);
+  }
   if (!active) {
     for (const [token,activeSession] of activeSessions) {
       if (activeSession.userId === id) activeSessions.delete(token);
@@ -497,18 +797,11 @@ app.post('/api/admin/users/:id', (req,res) => {
         delete socket.data.sessionUserId;
         delete socket.data.teamExtensionUserId;
         delete socket.data.teamExtensionCode;
+        delete socket.data.sessionToken;
       }
     }
   }
   emitState(); res.json(snapshot());
-});
-
-app.get('/api/admin/credentials', (req,res) => {
-  const session = requestSession(req);
-  if (!session || session.role !== 'admin') {
-    return res.status(403).json({ error:'An Admin login is required to view stored credentials' });
-  }
-  res.json(db.prepare('SELECT id,password FROM users ORDER BY id').all());
 });
 
 app.post('/api/reset/:scope', (req,res) => {
@@ -567,7 +860,6 @@ app.post('/api/reset/:scope', (req,res) => {
   emitState(); res.json(snapshot());
 });
 
-let elapsedTimer = null;
 setInterval(() => {
   const e = eventRow();
   if (e.status === 'running' && e.elapsed < e.duration) {
@@ -577,18 +869,23 @@ setInterval(() => {
 },1000);
 
 io.on('connection', socket => {
-  socket.emit('state', snapshot());
+  socket.emit('state', snapshotForSession(null));
   socket.on('register-session', sessionToken => {
-    const session = activeSessions.get(String(sessionToken || ''));
-    if (session) socket.data.sessionUserId = session.userId;
+    const token = String(sessionToken || '');
+    const session = activeSessions.get(token);
+    if (!session || session.expiresAt<=Date.now()) return;
+    socket.data.sessionToken = token;
+    socket.data.sessionUserId = session.userId;
+    socket.emit('state',snapshotForSession(session));
   });
   socket.on('subscribe-team-extension', sessionToken => {
     if (socket.data.teamExtensionCode) socket.leave(`team-extension:${socket.data.teamExtensionCode}`);
     delete socket.data.teamExtensionCode;
     const session = activeSessions.get(String(sessionToken || ''));
-    if (session?.role !== 'team' || !session.teamCode) return;
+    if (session?.role !== 'team' || !session.teamCode || session.expiresAt<=Date.now()) return;
     socket.data.teamExtensionCode = session.teamCode;
     socket.data.teamExtensionUserId = session.userId;
+    socket.data.sessionToken = String(sessionToken);
     socket.data.sessionUserId = session.userId;
     socket.join(`team-extension:${session.teamCode}`);
   });
@@ -600,9 +897,6 @@ io.on('connection', socket => {
     delete socket.data.teamExtensionUserId;
   });
 });
-
-const PORT = process.env.PORT || 3001;
-server.listen(PORT, () => console.log(`Missing Pieces server listening on http://localhost:${PORT}`));
 
 app.post('/api/team-questions', (req,res) => {
   const session = requestSession(req);
@@ -703,4 +997,28 @@ if (!scoreColumns.includes('criterion_id') || scorePrimaryKey.join(',') !== 'tea
     if (criterionId) migrateScore.run(row.team_code,criterionId,row.judged_by || 'judge',row.score,row.updated_at);
   }
   db.exec('DROP TABLE team_scores; ALTER TABLE team_scores_v2 RENAME TO team_scores;');
+}
+
+const distDirectory = path.join(__dirname,'dist');
+if (isProduction && !fs.existsSync(path.join(distDirectory,'index.html'))) {
+  throw new Error('Production frontend build not found. Run npm run build before starting the server.');
+}
+app.use(express.static(distDirectory,{ fallthrough:true, index:false }));
+app.use((req,res,next) => {
+  if ((req.method==='GET' || req.method==='HEAD') && !req.path.startsWith('/api/')) {
+    return res.sendFile(path.join(distDirectory,'index.html'),error=>{
+      if (error) next(error);
+    });
+  }
+  next();
+});
+
+const PORT = Number(process.env.PORT || 3001);
+if (!Number.isInteger(PORT) || PORT<1 || PORT>65535) throw new Error('PORT must be a valid TCP port');
+server.listen(PORT,'0.0.0.0',() => console.log(`Missing Pieces server listening on port ${PORT}`));
+for (const signal of ['SIGINT','SIGTERM']) {
+  process.once(signal,() => server.close(() => {
+    db.close();
+    process.exit(0);
+  }));
 }

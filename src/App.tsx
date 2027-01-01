@@ -15,7 +15,7 @@ type SubmissionDraft = { decision:string; evidence:string; risks:string; saved_a
 type State = {
   event:{name:string;status:string;elapsed:number;duration:number;mission_update:string;mission_update_id:number;credit_transfer_enabled:number;vault_unlocked:number}
   settings:{case_title:string;case_study:string;question:string}
-  teams:Team[]; users:{id:number;username:string;role:Role;team_code:string|null;display_name:string|null;active:number}[];
+  teams:Team[]; users:{id:number;username:string;role:Role;team_code:string|null;display_name:string|null;active:number;locked:number;lock_reason:string|null;lock_count:number;locked_at:string|null}[];
   vault:VaultItem[]; invites:any[]; messages:any[]; transactions:any[]
   submissions:{id:number;team_code:string;decision:string;evidence:string;risks:string;submitted_at:string}[]; purchases:any[]
   teamMembers:{team_code:string;member_name:string;member_order:number}[];
@@ -23,9 +23,11 @@ type State = {
   judgingCriteria:{id:number;title:string;description:string;display_order:number;active:number}[];
   teamScores:{team_code:string;criterion_id:number;score:number;judged_by:string;updated_at:string}[];
 }
+type PostResult = State & {issuedCredential?:{username:string;password:string}}
+type Post = (path:string,body?:any)=>Promise<PostResult>
 
-const API = 'http://localhost:3001'
-const socket = io(API)
+const API = (import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:3001' : '')).replace(/\/+$/,'')
+const socket = io(API || undefined)
 
 function formatTime(seconds:number) {
   const m = Math.floor(seconds/60)
@@ -60,15 +62,6 @@ async function getTeamSubmissionDraft(sessionToken:string) {
   return data.draft as SubmissionDraft | null
 }
 
-async function getAdminCredentials(sessionToken:string) {
-  const response = await fetch(`${API}/api/admin/credentials`,{
-    headers:{Authorization:`Bearer ${sessionToken}`}
-  })
-  const data = await response.json()
-  if (!response.ok) throw new Error(data.error || 'Could not load stored credentials')
-  return data as {id:number;password:string}[]
-}
-
 function App() {
   const [session,setSession] = useState<{role:Role;username:string;teamCode?:string;sessionToken:string}|null>(null)
   const [state,setState] = useState<State|null>(null)
@@ -79,10 +72,25 @@ function App() {
   const [showUpdate,setShowUpdate] = useState(false)
 
   useEffect(() => {
-    fetch(`${API}/api/state`).then(r=>r.json()).then(setState).catch(()=>{})
-    socket.on('state',setState)
-    return () => { socket.off('state') }
-  },[])
+    const headers:Record<string,string> = {}
+    if (session?.sessionToken) headers.Authorization = `Bearer ${session.sessionToken}`
+    fetch(`${API}/api/state`,{headers})
+      .then(async response=>{
+        const data=await response.json()
+        if(!response.ok) throw new Error(data.error || 'Could not load event state')
+        setState(data as State)
+      })
+      .catch(error=>console.error('Could not load event state',error))
+  },[session?.sessionToken])
+
+  useEffect(() => {
+    const receiveState = (nextState:State) => {
+      if (session && !Array.isArray(nextState.teams)) return
+      setState(nextState)
+    }
+    socket.on('state',receiveState)
+    return () => { socket.off('state',receiveState) }
+  },[session?.sessionToken])
 
   useEffect(() => {
     if (!session) return
@@ -94,13 +102,59 @@ function App() {
       setLoginError('This account has been deactivated.')
       setSession(null)
     }
+    const sessionExpired = () => {
+      setLoginError('Your session expired. Please sign in again.')
+      setSession(null)
+    }
+    const accountLocked = (payload:{reason:string}) => {
+      setLoginError(`This Team profile is locked: ${payload.reason}`)
+      setSession(null)
+    }
     if (socket.connected) registerSession()
     socket.on('connect',registerSession)
     socket.on('accountDisabled',accountDisabled)
+    socket.on('sessionExpired',sessionExpired)
+    socket.on('accountLocked',accountLocked)
     return () => {
       socket.off('connect',registerSession)
       socket.off('accountDisabled',accountDisabled)
+      socket.off('sessionExpired',sessionExpired)
+      socket.off('accountLocked',accountLocked)
       if (session.role==='team'&&socket.connected) socket.emit('unsubscribe-team-extension',session.sessionToken)
+    }
+  },[session?.role,session?.sessionToken])
+
+  useEffect(() => {
+    if (!session || session.role !== 'team') return
+    let locked = false
+    let reportTimer:number|undefined
+    const monitoringStartedAt = Date.now()
+    const canReportViolation = () => Date.now() - monitoringStartedAt >= 3000
+
+    const reportViolation = (type:'tab_hidden'|'window_blur'|'fullscreen_exit') => {
+      if (locked) return
+      locked = true
+      if (reportTimer) window.clearTimeout(reportTimer)
+      reportTimer = window.setTimeout(() => {
+        fetch(`${API}/api/team-security/violation`,{
+          method:'POST',
+          headers:{'Content-Type':'application/json',Authorization:`Bearer ${session.sessionToken}`},
+          body:JSON.stringify({type})
+        }).catch(error=>console.error('Could not report Team security violation',error))
+      },150)
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden' && canReportViolation()) reportViolation('tab_hidden')
+    }
+    const onBlur = () => {
+      if (canReportViolation()) reportViolation('window_blur')
+    }
+    document.addEventListener('visibilitychange',onVisibilityChange)
+    window.addEventListener('blur',onBlur)
+    return () => {
+      document.removeEventListener('visibilitychange',onVisibilityChange)
+      window.removeEventListener('blur',onBlur)
+      if (reportTimer) window.clearTimeout(reportTimer)
     }
   },[session?.role,session?.sessionToken])
 
@@ -115,13 +169,14 @@ function App() {
 
   const eventRunning=Boolean(state?.event.status==='running'&&state.event.elapsed<state.event.duration)
 
-  const post = async (path:string, body:any={}) => {
+  const post = async (path:string, body:any={}):Promise<PostResult> => {
     const headers:Record<string,string> = {'Content-Type':'application/json'}
     if (session?.sessionToken) headers.Authorization = `Bearer ${session.sessionToken}`
     const r = await fetch(`${API}${path}`,{method:'POST',headers,body:JSON.stringify(body)})
     const data = await r.json()
     if (!r.ok) throw new Error(data.error || 'Request failed')
-    setState(data)
+    setState(data as State)
+    return data as PostResult
   }
 
   const login = async (e:React.FormEvent) => {
@@ -133,6 +188,7 @@ function App() {
     const r = await fetch(`${API}/api/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password,role:loginRole})})
     const data = await r.json()
     if (!r.ok) { setLoginError(data.error); return }
+    setState(null)
     setSession(data)
   }
 
@@ -145,9 +201,15 @@ function App() {
 
   if (!session) return <Login loginRole={loginRole} selectRole={selectRole} username={username} password={password}
     setUsername={setUsername} setPassword={setPassword} login={login} error={loginError} eventRunning={eventRunning} />
-  if (!state) return <div className="loading"><div className="piece-loader">◆</div><p>Connecting to the control room…</p></div>
+  if (!state || !Array.isArray(state.teams)) return <div className="loading"><div className="piece-loader">◆</div><p>Connecting to the control room…</p></div>
 
-  const logout = () => setSession(null)
+  const logout = () => {
+    const token=session.sessionToken
+    fetch(`${API}/api/logout`,{method:'POST',headers:{Authorization:`Bearer ${token}`}})
+      .then(response=>{if(!response.ok) throw new Error('Could not revoke the current session')})
+      .catch(error=>console.error('Could not revoke the current session',error))
+    setSession(null)
+  }
 
   return <div className="app-shell">
     {showUpdate && <MissionUpdate text={state.event.mission_update} close={()=>setShowUpdate(false)} />}
@@ -156,7 +218,7 @@ function App() {
       <Topbar state={state} role={session.role} />
       {session.role === 'team' && <TeamDashboard state={state} teamCode={session.teamCode!} sessionToken={session.sessionToken} post={post} />}
       {session.role === 'organizer' && <OrganizerDashboard state={state} post={post} sessionToken={session.sessionToken} />}
-      {session.role === 'admin' && <AdminDashboard state={state} post={post} sessionToken={session.sessionToken} />}
+      {session.role === 'admin' && <AdminDashboard state={state} post={post} />}
       {session.role === 'judge' && <JudgeDashboard state={state} judgeUsername={session.username} post={post} />}
     </main>
   </div>
@@ -228,7 +290,7 @@ function MissionUpdate({text,close}:{text:string;close:()=>void}) {
   </div></div>
 }
 
-function TeamDashboard({state,teamCode,sessionToken,post}:{state:State;teamCode:string;sessionToken:string;post:(p:string,b?:any)=>Promise<void>}) {
+function TeamDashboard({state,teamCode,sessionToken,post}:{state:State;teamCode:string;sessionToken:string;post:Post}) {
   const [tab,setTab] = useState('Case Study')
   const team = state.teams.find(t=>t.code===teamCode)
   if (!team) return <div className="loading"><p>Team account is not assigned to a registered team.</p></div>
@@ -291,7 +353,7 @@ function CaseStudy({state,teamCode,sessionToken}:{state:State;teamCode:string;se
 }
 function Reliability({label,text,tone}:{label:string;text:string;tone:string}) { return <div className="reliability"><span className={`dot ${tone}`}></span><strong>{label}</strong><p>{text}</p></div> }
 
-function DataVault({state,team,sessionToken,post}:{state:State;team:Team;sessionToken:string;post:(p:string,b?:any)=>Promise<void>}) {
+function DataVault({state,team,sessionToken,post}:{state:State;team:Team;sessionToken:string;post:Post}) {
   const purchased = new Set(state.purchases.filter(p=>p.team_code===team.code).map(p=>p.vault_id))
   const [notice,setNotice]=useState('')
   const [itemDetails,setItemDetails]=useState<Record<number,string>>({})
@@ -325,7 +387,7 @@ function DataVault({state,team,sessionToken,post}:{state:State;team:Team;session
     })}</div></>
 }
 
-function Exchange({state,team,post}:{state:State;team:Team;post:(p:string,b?:any)=>Promise<void>}) {
+function Exchange({state,team,post}:{state:State;team:Team;post:Post}) {
   const recipientCodes=state.teams.filter(t=>t.code!==team.code).map(t=>t.code)
   const recipientKey=recipientCodes.join('|')
   const [inviteTo,setInviteTo] = useState(recipientCodes[0] || '')
@@ -364,7 +426,7 @@ function Exchange({state,team,post}:{state:State;team:Team;post:(p:string,b?:any
   </div>
 }
 
-function Submit({state,team,sessionToken,post}:{state:State;team:Team;sessionToken:string;post:(p:string,b?:any)=>Promise<void>}) {
+function Submit({state,team,sessionToken,post}:{state:State;team:Team;sessionToken:string;post:Post}) {
   const [decision,setDecision] = useState(''); const [evidence,setEvidence] = useState(''); const [risks,setRisks] = useState('')
   const [message,setMessage] = useState('')
   const [draftLoading,setDraftLoading] = useState(true)
@@ -425,7 +487,7 @@ function Submit({state,team,sessionToken,post}:{state:State;team:Team;sessionTok
 }
 function Criterion({n,title}:{n:string;title:string}){return <div className="criterion"><span>{n}</span><strong>{title}</strong><Eye size={15}/></div>}
 
-function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?:any)=>Promise<void>;sessionToken:string}) {
+function AdminDashboard({state,post}:{state:State;post:Post}) {
   const [tab,setTab] = useState('Event Control')
   const [code,setCode] = useState(state.teams[0]?.code || 'A')
   const [selectedTeam,setSelectedTeam] = useState(state.teams[0]?.code || 'A')
@@ -440,6 +502,7 @@ function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?
   const [teamCredits,setTeamCredits] = useState(10)
   const [members,setMembers] = useState(['','',''])
   const [accountMessage,setAccountMessage] = useState('')
+  const [issuedCredential,setIssuedCredential] = useState<{username:string;password:string}|null>(null)
   const [criterionTitle,setCriterionTitle] = useState('')
   const [criterionDescription,setCriterionDescription] = useState('')
   const [criterionMessage,setCriterionMessage] = useState('')
@@ -449,23 +512,6 @@ function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?
   const [editingCredentialId,setEditingCredentialId] = useState<number|null>(null)
   const [credentialDraft,setCredentialDraft] = useState({username:'',displayName:'',password:''})
   const [credentialMessage,setCredentialMessage] = useState('')
-  const [credentialPasswords,setCredentialPasswords] = useState<Record<number,string>>({})
-  const [credentialRefreshKey,setCredentialRefreshKey] = useState(0)
-  const credentialUserIds=state.users.map(user=>user.id).join(',')
-
-  useEffect(() => {
-    let active=true
-    getAdminCredentials(sessionToken)
-      .then(credentials=>{
-        if(!active) return
-        const passwords:Record<number,string>={}
-        credentials.forEach(item=>{passwords[item.id]=item.password})
-        setCredentialPasswords(passwords)
-      })
-      .catch(error=>{if(active)setCredentialMessage(error.message)})
-    return ()=>{active=false}
-  },[sessionToken,credentialRefreshKey,credentialUserIds])
-
   const control=(action:string)=>post('/api/event/control',{action})
   const adjust=()=>post('/api/admin/credit',{code,amount:credits,action:'set'})
   const updateTradingControls=async(update:{creditTransferEnabled?:boolean;vaultUnlocked?:boolean})=>{
@@ -500,12 +546,14 @@ function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?
 
   const createAccount=async()=>{
     if (!newUsername.trim() || !newPassword.trim()) { setAccountMessage('Username and password are required'); return }
+    if (newPassword.length<12) { setAccountMessage('Use a password with at least 12 characters'); return }
     if (!displayName.trim()) { setAccountMessage(newRole === 'team' ? 'Team name is required' : 'Name is required'); return }
     if (newRole === 'team' && !teamName.trim()) { setAccountMessage('Team name is required'); return }
     try {
+      const credential={username:newUsername.trim(),password:newPassword}
       await post('/api/admin/users',{username:newUsername.trim(),password:newPassword,role:newRole,displayName:displayName.trim(),teamCode:newTeamCode,teamName:newRole==='team'?teamName.trim():undefined,department:newRole==='team'?department:'General',credits:newRole==='team'?teamCredits:10,members:newRole==='team'?members:[]})
-      setCredentialRefreshKey(key=>key+1)
-      setNewUsername(''); setNewPassword(''); setDisplayName(''); setMembers(['','','']); setAccountMessage('Credential issued and saved')
+      setIssuedCredential(credential)
+      setNewUsername(''); setNewPassword(''); setDisplayName(''); setMembers(['','','']); setAccountMessage('Credential issued. Copy the one-time password below.')
     } catch (error:any) { setAccountMessage(error.message) }
   }
 
@@ -524,7 +572,6 @@ function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?
         password:credentialDraft.password,
         active:user.active
       })
-      setCredentialRefreshKey(key=>key+1)
       setEditingCredentialId(null)
       setCredentialDraft({username:'',displayName:'',password:''})
       setCredentialMessage('Credential updated')
@@ -537,6 +584,13 @@ function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?
         active:user.active ? 0 : 1
       })
       setCredentialMessage(`${user.username} ${user.active ? 'deactivated' : 'activated'}`)
+    } catch(error:any) { setCredentialMessage(error.message) }
+  }
+
+  const unlockCredential=async(user:State['users'][number])=>{
+    try {
+      await post(`/api/admin/users/${user.id}`,{locked:false})
+      setCredentialMessage(`${user.username} profile unlocked`)
     } catch(error:any) { setCredentialMessage(error.message) }
   }
 
@@ -578,6 +632,7 @@ function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?
           <div className="member-editor"><div className="member-editor-heading"><span>Team members (3–5)</span><div><button type="button" onClick={()=>{if(members.length>3)setMembers(members.slice(0,-1))}} disabled={members.length<=3} aria-label="Remove team member">−</button><strong>{members.length}</strong><button type="button" onClick={()=>{if(members.length<5)setMembers([...members,''])}} disabled={members.length>=5} aria-label="Add team member">+</button></div></div><div className="member-input-grid">{members.map((name,index)=><label key={index}>Member {index+1}<input value={name} onChange={e=>setMembers(members.map((member,memberIndex)=>memberIndex===index?e.target.value:member))} placeholder={`Member ${index+1} name`}/></label>)}</div></div>
         </div>}
         {accountMessage&&<div className="notice">{accountMessage}</div>}
+        {issuedCredential&&<div className="notice" role="status">One-time password for <strong>{issuedCredential.username}</strong>: <code>{issuedCredential.password}</code>. Save it now; it cannot be viewed again.</div>}
         <button className="primary full" onClick={createAccount}>Issue & store credential <ShieldCheck size={15}/></button>
       </section>}
 
@@ -594,8 +649,8 @@ function AdminDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?
         <div className="credential-list">{state.users?.map(user=><div key={user.id}>
           <div className={`credential-row ${user.active?'':'inactive'}`}>
             <div className="credential-avatar">{(user.display_name||user.username).slice(0,2).toUpperCase()}</div>
-            <div><strong>{user.display_name||user.username}</strong><span>{user.username} · {user.role}{user.team_code ? ` · Team ${user.team_code}` : ''}</span><span className={`credential-status ${user.active?'active':'inactive'}`}>{user.active?'Active':'Inactive'}</span><code>{credentialPasswords[user.id]??'Loading…'}</code></div>
-            <div className="credential-actions"><button type="button" className="reset-button" onClick={()=>editCredential(user)}>Edit</button><button type="button" className={`reset-button ${user.active?'reset-master':''}`} onClick={()=>toggleCredential(user)}>{user.active?'Deactivate':'Activate'}</button></div>
+            <div><strong>{user.display_name||user.username}</strong><span>{user.username} · {user.role}{user.team_code ? ` · Team ${user.team_code}` : ''}</span><span className={`credential-status ${user.locked?'inactive':user.active?'active':'inactive'}`}>{user.locked?'Locked':user.active?'Active':'Inactive'}</span>{Boolean(user.locked)&&<span>{user.lock_reason || 'Tab security violation'} · {user.lock_count} violation(s)</span>}<span>Password is securely stored and cannot be viewed.</span></div>
+            <div className="credential-actions"><button type="button" className="reset-button" onClick={()=>editCredential(user)}>Edit</button>{Boolean(user.locked)&&<button type="button" className="primary" onClick={()=>unlockCredential(user)}>Unlock</button>}<button type="button" className={`reset-button ${user.active?'reset-master':''}`} onClick={()=>toggleCredential(user)}>{user.active?'Deactivate':'Activate'}</button></div>
           </div>
           {editingCredentialId===user.id&&<div className="credential-editor">
             <div className="form-grid"><label>Display name<input value={credentialDraft.displayName} onChange={e=>setCredentialDraft(current=>({...current,displayName:e.target.value}))}/></label><label>Username<input value={credentialDraft.username} onChange={e=>setCredentialDraft(current=>({...current,username:e.target.value}))}/></label></div>
@@ -637,7 +692,7 @@ function Metric({icon,label,value,tone}:{icon:React.ReactNode;label:string;value
   return <div className="metric"><div className={`metric-icon ${tone}`}>{icon}</div><div><span>{label}</span><strong>{value}</strong></div></div>
 }
 
-function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:string,b?:any)=>Promise<void>;sessionToken:string}) {
+function OrganizerDashboard({state,post,sessionToken}:{state:State;post:Post;sessionToken:string}) {
   const [tab,setTab] = useState('Case Content')
   const [title,setTitle] = useState(state.settings.case_title)
   const [study,setStudy] = useState(state.settings.case_study)
@@ -649,6 +704,7 @@ function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:strin
   const [teamName,setTeamName] = useState('Team E')
   const [department,setDepartment] = useState('Special Operations')
   const [teamMessage,setTeamMessage] = useState('')
+  const [issuedTeamCredential,setIssuedTeamCredential] = useState<{username:string;password:string}|null>(null)
   const [questionTeam,setQuestionTeam] = useState(state.teams[0]?.code || '')
   const [teamQuestion,setTeamQuestion] = useState(state.teamQuestions.find(item=>item.team_code===state.teams[0]?.code)?.question || '')
   const [teamCaseExtension,setTeamCaseExtension] = useState('')
@@ -661,7 +717,7 @@ function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:strin
   const assignedTeamQuestion=state.teamQuestions.find(item=>item.team_code===questionTeam)?.question || ''
 
   const refreshCaseConfiguration=async()=>{
-    const response=await fetch(`${API}/api/state`)
+    const response=await fetch(`${API}/api/state`,{headers:{Authorization:`Bearer ${sessionToken}`}})
     if(!response.ok) throw new Error('Could not reload the reset case configuration')
     const nextState:State=await response.json()
     setTitle(nextState.settings.case_title)
@@ -692,8 +748,9 @@ function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:strin
 
   const addTeam=async()=>{
     try {
-      await post('/api/teams',{code:teamCode.trim().toUpperCase(),name:teamName,department,credits:10})
-      setTeamMessage('Team created and team credential generated')
+      const result=await post('/api/teams',{code:teamCode.trim().toUpperCase(),name:teamName,department,credits:10})
+      setIssuedTeamCredential(result.issuedCredential || null)
+      setTeamMessage(result.issuedCredential?'Team created. Copy the one-time password below.':'Team created')
       setTeamCode('')
       setTeamName('')
       setDepartment('')
@@ -759,6 +816,7 @@ function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:strin
         <div className="form-grid"><label>Code<input value={teamCode} onChange={e=>setTeamCode(e.target.value)} placeholder="E"/></label><label>Name<input value={teamName} onChange={e=>setTeamName(e.target.value)} placeholder="Team E"/></label></div>
         <label>Department<input value={department} onChange={e=>setDepartment(e.target.value)} placeholder="Special Operations"/></label>
         {teamMessage&&<div className="notice">{teamMessage}</div>}
+        {issuedTeamCredential&&<div className="notice" role="status">One-time password for <strong>{issuedTeamCredential.username}</strong>: <code>{issuedTeamCredential.password}</code>. Save it now; it cannot be viewed again.</div>}
         <button className="primary" onClick={addTeam}>Add team <Users size={15}/></button>
       </section>
     </div>}
@@ -767,7 +825,7 @@ function OrganizerDashboard({state,post,sessionToken}:{state:State;post:(p:strin
   </>
 }
 
-function JudgeDashboard({state,judgeUsername,post}:{state:State;judgeUsername:string;post:(p:string,b?:any)=>Promise<void>}) {
+function JudgeDashboard({state,judgeUsername,post}:{state:State;judgeUsername:string;post:Post}) {
   const [selected,setSelected]=useState(state.submissions[0]?.team_code||state.teams[0]?.code||'')
   const [scoreMessage,setScoreMessage] = useState('')
   const [scores,setScores] = useState<Record<number,number>>({})

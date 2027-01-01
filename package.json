@@ -10,7 +10,10 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "server": "node server.cjs",
-    "predev": "powershell -NoProfile -Command \"$ports = 3001,5173; foreach ($port in $ports) { Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue } }\""
+    "start": "node server.cjs"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   },
   "dependencies": {
     "@vitejs/plugin-react": "^6.3.0",
